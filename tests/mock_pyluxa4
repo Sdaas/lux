@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Mock for python3 -m pyluxa4. Controlled via LUX_MOCK_MODE env var.
+# Logs every call to $LUX_LOG_DIR/mock_calls.log for test assertions.
+#
+# LUX_MOCK_MODE values:
+#   normal         (default) Server running; all commands succeed
+#   server_down    api fails until serve is called, then succeeds
+#   server_timeout api always fails (serve never helps)
+#   cmd_fail       Server running; commands return status: fail
+set -euo pipefail
+
+readonly MODE="${LUX_MOCK_MODE:-normal}"
+readonly STATE_DIR="${LUX_LOG_DIR:-/tmp/lux_mock}"
+readonly CALL_LOG="${STATE_DIR}/mock_calls.log"
+readonly SERVE_FLAG="${STATE_DIR}/mock_served"
+
+# Record this invocation for test assertions
+echo "$*" >> "${CALL_LOG}"
+
+SUBCMD="${1:-}"
+
+respond_server_running() {
+    echo "{'error': '', 'path': '/pyluxa4/api/version', 'status': 'success', 'version': '1.7', 'version_path': '/pyluxa4/api/v1.7'}"
+}
+
+respond_server_down() {
+    echo "{'status': 'fail', 'code': 0, 'error': 'Server does not appear to be running'}"
+}
+
+respond_cmd_success() {
+    echo "{'code': 200, 'error': '', 'path': '/pyluxa4/api/v1.7/command/${SUBCMD}', 'status': 'success'}"
+}
+
+respond_cmd_fail() {
+    echo "{'code': 400, 'error': '400 Bad Request: command failed', 'path': '/pyluxa4/api/v1.7/command/${SUBCMD}', 'status': 'fail'}"
+}
+
+case "${SUBCMD}" in
+    api)
+        case "${MODE}" in
+            normal|cmd_fail)
+                respond_server_running
+                ;;
+            server_down)
+                if [[ -f "${SERVE_FLAG}" ]]; then
+                    respond_server_running
+                else
+                    respond_server_down
+                fi
+                ;;
+            server_timeout)
+                respond_server_down
+                ;;
+            *)
+                echo "mock_pyluxa4: unknown LUX_MOCK_MODE '${MODE}'" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    serve)
+        # Mark that serve was called (used by server_down mode)
+        touch "${SERVE_FLAG}"
+        ;;
+    color|off|strobe|pattern|kill)
+        case "${MODE}" in
+            cmd_fail)
+                respond_cmd_fail
+                ;;
+            *)
+                respond_cmd_success
+                ;;
+        esac
+        ;;
+    *)
+        echo "mock_pyluxa4: unknown subcommand '${SUBCMD}'" >&2
+        exit 1
+        ;;
+esac

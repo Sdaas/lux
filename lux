@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Configuration — all values overridable via environment variables
+# ---------------------------------------------------------------------------
+readonly PORT="${LUX_PORT:-5001}"
+readonly TOKEN="${LUX_TOKEN:-batsignal}"
+readonly LOG_DIR="${LUX_LOG_DIR:-${HOME}/.lux}"
+readonly SERVER_RETRY_COUNT="${LUX_RETRY_COUNT:-3}"
+readonly SERVER_RETRY_SLEEP="${LUX_RETRY_SLEEP:-3}"
+readonly STROBE_SPEED="${LUX_STROBE_SPEED:-25}"
+
+# Exit codes
+readonly EXIT_OK=0
+readonly EXIT_USAGE=1
+readonly EXIT_SERVER=2
+readonly EXIT_CMD=3
+
+# Global flags
+VERBOSE=0
+
+# Valid color sets
+readonly COLORS_WITH_OFF="red blue green cyan magenta yellow white off"
+readonly COLORS_WITHOUT_OFF="red blue green cyan magenta yellow white"
+
+# Build the pyluxa4 invocation as an array.
+# PYLUXA4_CMD can be set to a mock path for testing; defaults to python3 -m pyluxa4.
+if [[ -n "${PYLUXA4_CMD:-}" ]]; then
+    # Intentional word-split: supports both "python3 -m pyluxa4" and "/path/to/mock"
+    # shellcheck disable=SC2206
+    PYLUXA4=($PYLUXA4_CMD)
+else
+    PYLUXA4=(python3 -m pyluxa4)
+fi
+readonly PYLUXA4
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+log_info() {
+    echo "[lux] $*" >&2
+}
+
+log_error() {
+    echo "[lux] ERROR: $*" >&2
+}
+
+log_verbose() {
+    if [[ "${VERBOSE}" -eq 1 ]]; then
+        echo "[lux] $*" >&2
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+print_usage() {
+    cat <<'EOF'
+Usage: lux [--verbose] <command> [args]
+
+Commands:
+  help            Show this help message
+  color <color>   Set the Luxafor light color
+  strobe <color>  Strobe the Luxafor light (runs until next command)
+  off             Turn off the Luxafor light
+  police          Run the police light pattern (runs until next command)
+  stop            Stop the pyluxa4 server
+
+Valid colors for 'color':  red blue green cyan magenta yellow white off #RRGGBB
+Valid colors for 'strobe': red blue green cyan magenta yellow white #RRGGBB
+
+Options:
+  --verbose    Show full server responses and debug info
+
+Exit codes:
+  0  Success
+  1  Usage error (bad or missing arguments)
+  2  Server error (failed to start or connect)
+  3  Command error (pyluxa4 reported failure)
+
+Environment variable overrides:
+  LUX_PORT          Server port          (default: 5001)
+  LUX_TOKEN         Auth token           (default: batsignal)
+  LUX_LOG_DIR       Log directory        (default: ~/.lux)
+  LUX_RETRY_COUNT   Server start retries (default: 3)
+  LUX_RETRY_SLEEP   Seconds per retry    (default: 5)
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Dependency check — skipped when PYLUXA4_CMD is set (e.g. in tests)
+# ---------------------------------------------------------------------------
+check_deps() {
+    if [[ -n "${PYLUXA4_CMD:-}" ]]; then
+        return 0
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        log_error "python3 not found in PATH"
+        exit "${EXIT_SERVER}"
+    fi
+    if ! python3 -c "import pyluxa4" 2>/dev/null; then
+        log_error "pyluxa4 not installed — run: pip install pyluxa4"
+        exit "${EXIT_SERVER}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Log directory
+# ---------------------------------------------------------------------------
+ensure_log_dir() {
+    if [[ -e "${LOG_DIR}" && ! -d "${LOG_DIR}" ]]; then
+        log_error "LOG_DIR '${LOG_DIR}' exists but is not a directory"
+        exit "${EXIT_SERVER}"
+    fi
+    mkdir -p "${LOG_DIR}"
+}
+
+# ---------------------------------------------------------------------------
+# Color validation
+# Exits with EXIT_USAGE on invalid input.
+# Pass "--no-off" as second arg to disallow "off" (used by strobe).
+# ---------------------------------------------------------------------------
+validate_color() {
+    local color="$1"
+    local allow_off=true
+    [[ "${2:-}" == "--no-off" ]] && allow_off=false
+
+    local valid_list
+    if [[ "${allow_off}" == true ]]; then
+        valid_list="${COLORS_WITH_OFF}"
+    else
+        valid_list="${COLORS_WITHOUT_OFF}"
+    fi
+
+    local c
+    for c in ${valid_list}; do
+        [[ "${color}" == "${c}" ]] && return 0
+    done
+
+    if [[ "${color}" =~ ^#[0-9A-Fa-f]{6}$ ]]; then
+        return 0
+    fi
+
+    if [[ "${allow_off}" == false ]]; then
+        log_error "Invalid color: '${color}'. Valid: ${COLORS_WITHOUT_OFF} #RRGGBB"
+    else
+        log_error "Invalid color: '${color}'. Valid: ${COLORS_WITH_OFF} #RRGGBB"
+    fi
+    exit "${EXIT_USAGE}"
+}
+
+# ---------------------------------------------------------------------------
+# Server management
+# ---------------------------------------------------------------------------
+
+# Returns 0 if server is responding, 1 otherwise.
+check_server() {
+    local output
+    output=$("${PYLUXA4[@]}" api --port "${PORT}" 2>&1) || true
+    echo "${output}" | grep -q "'status': 'success'"
+}
+
+start_server() {
+    log_info "Starting pyluxa4 server on port ${PORT}..."
+    nohup "${PYLUXA4[@]}" serve --token "${TOKEN}" --port "${PORT}" \
+        >> "${LOG_DIR}/server.log" 2>&1 &
+    local pid=$!
+    echo "${pid}" > "${LOG_DIR}/server.pid"
+    log_verbose "Server started with PID ${pid}"
+}
+
+wait_for_server() {
+    local attempt=0
+    while [[ "${attempt}" -lt "${SERVER_RETRY_COUNT}" ]]; do
+        sleep "${SERVER_RETRY_SLEEP}"
+        if check_server; then
+            log_verbose "Server is ready"
+            return 0
+        fi
+        attempt=$(( attempt + 1 ))
+        log_verbose "Server not ready yet (attempt ${attempt}/${SERVER_RETRY_COUNT})"
+    done
+    log_error "Server failed to start after ${SERVER_RETRY_COUNT} attempts"
+    exit "${EXIT_SERVER}"
+}
+
+ensure_server() {
+    if check_server; then
+        log_verbose "Server already running on port ${PORT}"
+        return 0
+    fi
+    start_server
+    wait_for_server
+}
+
+# ---------------------------------------------------------------------------
+# Command execution
+# ---------------------------------------------------------------------------
+
+# Checks pyluxa4 JSON output for status. Exits EXIT_CMD on failure.
+check_result() {
+    local output="$1"
+    if echo "${output}" | grep -q "'status': 'success'"; then
+        log_verbose "Response: ${output}"
+        return 0
+    fi
+    log_error "Command failed. Server response: ${output}"
+    exit "${EXIT_CMD}"
+}
+
+# Runs a pyluxa4 subcommand with auth args appended, checks the result.
+run_command() {
+    local output
+    output=$("${PYLUXA4[@]}" "$@" --token "${TOKEN}" --port "${PORT}" 2>&1) || true
+    check_result "${output}"
+}
+
+# ---------------------------------------------------------------------------
+# Command handlers
+# ---------------------------------------------------------------------------
+cmd_color() {
+    if [[ $# -lt 1 ]]; then
+        log_error "'color' requires a color argument"
+        exit "${EXIT_USAGE}"
+    fi
+    validate_color "$1"
+    run_command color "$1"
+}
+
+cmd_strobe() {
+    if [[ $# -lt 1 ]]; then
+        log_error "'strobe' requires a color argument"
+        exit "${EXIT_USAGE}"
+    fi
+    validate_color "$1" --no-off
+    run_command strobe "$1" --speed "${STROBE_SPEED}"
+}
+
+cmd_stop() {
+    if ! check_server; then
+        log_info "Server is not running"
+        return 0
+    fi
+    log_info "Stopping pyluxa4 server on port ${PORT}..."
+    run_command kill
+    log_info "Server stopped"
+}
+
+cmd_off() {
+    run_command off
+}
+
+cmd_police() {
+    run_command pattern police --repeat 0
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing and dispatch
+# ---------------------------------------------------------------------------
+parse_args() {
+    if [[ $# -lt 1 ]]; then
+        log_error "No command given"
+        print_usage >&2
+        exit "${EXIT_USAGE}"
+    fi
+
+    if [[ "$1" == "--verbose" ]]; then
+        VERBOSE=1
+        shift
+    fi
+
+    if [[ $# -lt 1 ]]; then
+        log_error "No command given"
+        print_usage >&2
+        exit "${EXIT_USAGE}"
+    fi
+
+    local cmd="$1"
+    shift
+
+    case "${cmd}" in
+        help|--help)
+            print_usage
+            exit "${EXIT_OK}"
+            ;;
+        color)
+            ensure_server
+            cmd_color "$@"
+            ;;
+        strobe)
+            ensure_server
+            cmd_strobe "$@"
+            ;;
+        off)
+            ensure_server
+            cmd_off
+            ;;
+        police)
+            ensure_server
+            cmd_police
+            ;;
+        stop)
+            cmd_stop
+            ;;
+        *)
+            log_error "Unknown command: '${cmd}'"
+            log_error "Run 'lux help' for usage"
+            exit "${EXIT_USAGE}"
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+main() {
+    # Handle help before any filesystem or dependency checks
+    local first_arg="${1:-}"
+    if [[ "${first_arg}" == "help" || "${first_arg}" == "--help" ]]; then
+        print_usage
+        exit "${EXIT_OK}"
+    fi
+
+    check_deps
+    ensure_log_dir
+    parse_args "$@"
+}
+
+main "$@"
